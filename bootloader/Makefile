@@ -63,7 +63,7 @@ $(LIBDAISY_DIR)/Middlewares/ST/STM32_USB_Device_Library/Class/DFU/Src/usbd_dfu.c
 
 C_INCLUDES += \
 -I. \
--I$(LIBDAISY_DIR)/Middlewares/ST/STM32_USB_Device_Library/Class/DFU/Inc 
+-I$(LIBDAISY_DIR)/Middlewares/ST/STM32_USB_Device_Library/Class/DFU/Inc
 
 C_INCLUDES += $(EXTRA_C_DEFS)
 

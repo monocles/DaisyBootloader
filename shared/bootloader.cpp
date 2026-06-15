@@ -24,6 +24,82 @@ uint32_t daisy::startup_process(QSPIHandle::Config* ext_qspi_cfg)
   // Write the bootloader version
   boot_info.version = System::BootInfo::Version::v6_1;
 
+  // SWD staging: JLink writes firmware binary to AXI SRAM (0x24000000),
+  // then writes size to backup SRAM+0x20 and magic to backup SRAM+0x24,
+  // then issues a soft reset. We detect the magic, write SRAM→QSPI,
+  // and jump directly to SRAM. No USB needed.
+  {
+    // Magic and size written to DTCMRAM (0x20010000/04) by JLink.
+    // Backup SRAM (0x38800000) is write-protected when CPU is halted (PWR.DBP=0),
+    // so JLink cannot write there reliably. DTCMRAM has no such protection.
+    // DTCMRAM survives soft reset (SYSRESETREQ) but not power cycle — correct behavior.
+    static constexpr uint32_t kStageMagic = 0x5744464Cu; // 'SWDF'
+    volatile uint32_t* magic_p =
+        reinterpret_cast<volatile uint32_t*>(0x20010004u);
+    volatile uint32_t* size_p =
+        reinterpret_cast<volatile uint32_t*>(0x20010000u);
+
+    if(*magic_p == kStageMagic)
+    {
+      *magic_p = 0u; // consume flag — clear before any possible fault
+      uint32_t size = *size_p;
+      if(size > 0u && size <= 7936u * 1024u)
+      {
+        // Diagnostic log in Backup SRAM — survives soft reset, readable by JLink after staging.
+        // Read with: printf "mem32 0x38800030 4\nq\n" | JLinkExe -device STM32H750IB -if SWD -speed 4000 -autoconnect 1
+        // 0x38800030 = stage (0x01=magic ok, 0x02=qspi init, 0x03=qspi ok, 0x04=erase ok, 0x05=write ok, 0xFF=qspi fail)
+        // 0x38800034 = QSPI Init return value
+        // 0x38800038 = Erase return value
+        // 0x3880003C = Write return value
+        volatile uint32_t* diag       = reinterpret_cast<volatile uint32_t*>(0x38800030u);
+        volatile uint32_t* diag_init  = reinterpret_cast<volatile uint32_t*>(0x38800034u);
+        volatile uint32_t* diag_erase = reinterpret_cast<volatile uint32_t*>(0x38800038u);
+        volatile uint32_t* diag_write = reinterpret_cast<volatile uint32_t*>(0x3880003Cu);
+        *diag = 0x01u; *diag_init = 0u; *diag_erase = 0u; *diag_write = 0u;
+
+        HAL_Init();
+        *diag = 0x02u;
+
+        QSPIHandle::Config qcfg;
+        qcfg.device          = QSPIHandle::Config::Device::IS25LP064A;
+        qcfg.mode            = QSPIHandle::Config::Mode::INDIRECT_POLLING;
+        qcfg.pin_config.io0  = Pin(PORTF, 8);
+        qcfg.pin_config.io1  = Pin(PORTF, 9);
+        qcfg.pin_config.io2  = Pin(PORTF, 7);
+        qcfg.pin_config.io3  = Pin(PORTF, 6);
+        qcfg.pin_config.clk  = Pin(PORTF, 10);
+        qcfg.pin_config.ncs  = Pin(PORTG, 6);
+
+        QSPIHandle qspi;
+        auto qinit = qspi.Init(qcfg);
+        *diag_init = static_cast<uint32_t>(qinit);
+        if(qinit == QSPIHandle::Result::OK)
+        {
+          *diag = 0x03u;
+          constexpr uint32_t kQspiDest = 0x90040000u;
+          uint8_t* src = reinterpret_cast<uint8_t*>(0x24000000u);
+          auto er = qspi.Erase(kQspiDest, kQspiDest + size);
+          *diag_erase = static_cast<uint32_t>(er);
+          *diag = 0x04u;
+          auto wr = qspi.Write(kQspiDest, size, src);
+          *diag_write = static_cast<uint32_t>(wr);
+          *diag = 0x05u;
+        }
+        else
+        {
+          *diag = 0xFFu;
+        }
+
+        // Firmware already in SRAM (from JLink loadfile) — jump directly.
+        // On next cold boot the bootloader will copy from QSPI to SRAM normally.
+        boot_info.status = System::BootInfo::Type::JUMP;
+        boot_info.data   = 0x24000000u;
+        HAL_NVIC_SystemReset();
+        while(true) {}
+      }
+    }
+  }
+
   if (boot_info.status == System::BootInfo::Type::JUMP)
   {
     boot_info.status = System::BootInfo::Type::INVALID;
